@@ -9,6 +9,14 @@ export type ChargingState =
   | "float"
   | "idle"
   | "unknown";
+export type SolarChargeState =
+  | "off"
+  | "bulk"
+  | "absorption"
+  | "float"
+  | "equalize"
+  | "fault"
+  | "unknown";
 export type TankKind = "fresh" | "gray" | "black" | "propane" | "fuel";
 export type NodeStatus = "online" | "degraded" | "offline";
 export type Severity = "info" | "warning" | "critical";
@@ -58,6 +66,25 @@ export interface TpmsResponse {
   node_id: string | null;
   timestamp: string | null;
   stale: boolean;
+}
+
+export interface Solar {
+  id: string;
+  name?: string;
+  pv_power_w: number;
+  pv_voltage_v?: number;
+  pv_current_a?: number;
+  battery_voltage_v?: number;
+  charge_current_a?: number;
+  yield_today_wh?: number;
+  charge_state?: SolarChargeState;
+  node_id: string;
+  source: Source;
+  timestamp: string;
+  stale: boolean;
+}
+export interface SolarResponse {
+  solar: Solar | null;
 }
 
 export interface NodeView {

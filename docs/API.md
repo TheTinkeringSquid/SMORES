@@ -15,10 +15,10 @@ System summary and liveness.
 ```json
 {
   "status": "ok",
-  "node_count": 3,
-  "online_nodes": 3,
+  "node_count": 4,
+  "online_nodes": 4,
   "alert_count": 1,
-  "subsystems_present": ["battery", "tanks", "tpms"]
+  "subsystems_present": ["battery", "tanks", "tpms", "solar"]
 }
 ```
 
@@ -59,6 +59,21 @@ All monitored wheels from the latest TPMS report. `pressure_kpa` is canonical
 }
 ```
 
+### `GET /solar`
+Latest solar charge controller reading, or `{ "solar": null }` if none yet.
+```json
+{
+  "solar": {
+    "id": "solar-1", "name": "Roof Solar",
+    "pv_power_w": 288.0, "pv_voltage_v": 36.0, "pv_current_a": 8.0,
+    "battery_voltage_v": 13.2, "charge_current_a": 21.2,
+    "yield_today_wh": 1240.0, "charge_state": "bulk",
+    "node_id": "solar-node-01", "source": "mock",
+    "timestamp": "2026-06-18T20:00:00Z", "stale": false
+  }
+}
+```
+
 ### `GET /nodes`
 The node registry with liveness (per-node stale windows from `smores.toml`).
 ```json
@@ -92,7 +107,7 @@ Trend history for one subsystem+metric, sampled into SQLite every 10s. Returns
 Query params: `subsystem` (default `battery`), `metric` (default `soc_percent`),
 `since` (RFC 3339, default epoch), `limit` (default 500, max 5000). Metric keys:
 `soc_percent` / `voltage_v` / `current_a` (battery), `level_percent:<tank_id>`
-(tanks), `pressure_kpa:<position>` (tpms).
+(tanks), `pressure_kpa:<position>` (tpms), `pv_power_w` (solar).
 
 ```
 GET /history?subsystem=battery&metric=soc_percent&limit=200
@@ -106,7 +121,8 @@ GET /history?subsystem=battery&metric=soc_percent&limit=200
 
 ### `GET /stream`
 Server-sent events. Emits an `update` event whose `data` is the key of the
-subsystem that just changed (`battery` / `tanks` / `tpms` / `nodes` / `alerts`).
+subsystem that just changed (`battery` / `tanks` / `tpms` / `solar` /
+`nodes` / `alerts`).
 The dashboard refetches the matching data on receipt; the 15s query poll is the
 fallback if the stream drops.
 

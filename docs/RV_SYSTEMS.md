@@ -140,10 +140,10 @@ re-sensing everything.
 
 ## Canonical subsystem ids (registry)
 
-Implemented in M1: `battery`, `tanks`, `tpms`.
+Implemented: `battery`, `tanks`, `tpms`, `solar`.
 
 Reserved (named now for node-author consistency; stored as `unknown` until
-implemented): `solar`, `inverter`, `shore_power`, `ems`, `generator`, `water`,
+implemented): `inverter`, `shore_power`, `ems`, `generator`, `water`,
 `hvac`, `fans`, `fridge`, `safety`, `leveling`, `slides`, `awning`, `chassis`,
 `powertrain`, `lighting`, `connectivity`, `cameras`, `infotainment`, `location`,
 `security`, `appliances`.

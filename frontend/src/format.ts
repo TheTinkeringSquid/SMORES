@@ -1,7 +1,10 @@
 // Display-only conversions and formatting. The API/bus stays in canonical SI
-// units (kPa, °C); psi/relative-time live here in the frontend.
+// units (kPa, °C); psi/kWh/relative-time live here in the frontend.
 
 export const kpaToPsi = (kpa: number): number => kpa * 0.145038;
+
+export const whToKwh = (wh: number | undefined): number | undefined =>
+  wh === undefined ? undefined : wh / 1000;
 
 export function fmt(n: number | undefined | null, digits = 1): string {
   return n === undefined || n === null ? "—" : n.toFixed(digits);

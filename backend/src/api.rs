@@ -32,6 +32,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/battery", get(battery))
         .route("/api/v1/tanks", get(tanks))
         .route("/api/v1/tpms", get(tpms))
+        .route("/api/v1/solar", get(solar))
         .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/alerts", get(alerts))
         .route("/api/v1/history", get(history))
@@ -67,6 +68,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<SystemHealth> {
     }
     if store.tpms.is_some() {
         subsystems_present.push("tpms".to_string());
+    }
+    if store.solar.is_some() {
+        subsystems_present.push("solar".to_string());
     }
     subsystems_present.extend(store.unknown.keys().cloned());
 
@@ -159,6 +163,33 @@ async fn tpms(State(state): State<Arc<AppState>>) -> Json<TpmsResponse> {
 }
 
 #[derive(Serialize)]
+struct SolarView {
+    #[serde(flatten)]
+    data: Solar,
+    node_id: String,
+    source: Source,
+    timestamp: Timestamp,
+    stale: bool,
+}
+
+#[derive(Serialize)]
+struct SolarResponse {
+    solar: Option<SolarView>,
+}
+
+async fn solar(State(state): State<Arc<AppState>>) -> Json<SolarResponse> {
+    let store = state.inner.read().await;
+    let solar = store.solar.as_ref().map(|s| SolarView {
+        data: s.data.clone(),
+        node_id: s.node_id.clone(),
+        source: s.source,
+        timestamp: s.timestamp,
+        stale: state.is_stale(s.received_at),
+    });
+    Json(SolarResponse { solar })
+}
+
+#[derive(Serialize)]
 struct NodeView {
     node_id: String,
     last_seen: Timestamp,
@@ -217,8 +248,8 @@ async fn history(
 }
 
 /// Server-sent events. Emits an `update` event whose data is the key of the
-/// subsystem that changed (`battery`/`tanks`/`tpms`/`nodes`/`alerts`); the
-/// dashboard refetches that data on receipt. A polling fallback covers any gaps.
+/// subsystem that changed (`battery`/`tanks`/`tpms`/`solar`/`nodes`/
+/// `alerts`); the dashboard refetches that data on receipt. A polling fallback covers any gaps.
 async fn stream(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {

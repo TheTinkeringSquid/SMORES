@@ -58,7 +58,7 @@ MQTT broker runs as service `mqtt` on port `1883`. VS Code tasks `backend:run`,
 
 Early development. Milestone 1 flows mock telemetry through the real
 architecture (MQTT → typed backend state store → REST → dashboard cards) for
-battery, tanks, and TPMS — provable end-to-end with **no hardware required**.
+battery, tanks, TPMS, and solar — provable end-to-end with **no hardware required**.
 
 ## License
 
