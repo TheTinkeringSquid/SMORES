@@ -1,11 +1,12 @@
 import { useApi, useHistory } from "../api";
 import type { Tank, TanksResponse } from "../types";
 import { fmt } from "../format";
+import { NodeGroups } from "./NodeGroups";
 import { StatusCard } from "./StatusCard";
 import { Sparkline } from "./Sparkline";
 
 function TankRow({ tank }: { tank: Tank }) {
-  const hist = useHistory("tanks", `level_percent:${tank.id}`);
+  const hist = useHistory("tanks", `level_percent:${tank.id}`, tank.node_id, tank.id);
   const trend = hist.data?.map((p) => p.value) ?? [];
   const pct = Math.max(0, Math.min(100, tank.level_percent));
   return (
@@ -37,11 +38,15 @@ export function TanksCard() {
       error={q.isError}
       empty={tanks.length === 0}
     >
-      <div className="bars">
-        {tanks.map((t) => (
-          <TankRow tank={t} key={t.id} />
-        ))}
-      </div>
+      <NodeGroups devices={tanks}>
+        {(group) => (
+          <div className="bars">
+            {group.map((t) => (
+              <TankRow tank={t} key={t.id} />
+            ))}
+          </div>
+        )}
+      </NodeGroups>
     </StatusCard>
   );
 }

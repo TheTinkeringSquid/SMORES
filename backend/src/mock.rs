@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rumqttc::{AsyncClient, MqttOptions, QoS};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::config::Config;
 
@@ -18,6 +18,44 @@ pub async fn run(cfg: Config) {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
+}
+
+/// Telemetry envelopes for the two simulated batteries: a house bank that cycles
+/// and a chassis (starter) battery that stays nearly full.
+pub(crate) fn batteries(t: f64, house_soc: f64, now: &str) -> [Value; 2] {
+    let house_current = -6.0 + 4.0 * (t / 4.0).cos();
+    let chassis_soc = 96.0 + (t / 9.0).sin();
+    [
+        battery("battery-node-01", "house-1", "House Battery", house_soc, house_current, 28.0, now),
+        battery("battery-node-02", "chassis-1", "Chassis Battery", chassis_soc, -0.3, 22.0, now),
+    ]
+}
+
+fn battery(
+    node_id: &str,
+    id: &str,
+    name: &str,
+    soc: f64,
+    current: f64,
+    temp_c: f64,
+    now: &str,
+) -> Value {
+    json!({
+        "schema": "smores.telemetry.v1",
+        "node_id": node_id,
+        "subsystem": "battery",
+        "source": "mock",
+        "timestamp": now,
+        "data": {
+            "id": id,
+            "name": name,
+            "soc_percent": (soc * 10.0).round() / 10.0,
+            "voltage_v": ((12.2 + soc / 100.0 * 1.4) * 100.0).round() / 100.0,
+            "current_a": (current * 10.0).round() / 10.0,
+            "temp_c": temp_c,
+            "charging_state": if current >= 0.0 { "charging" } else { "discharging" }
+        }
+    })
 }
 
 async fn run_once(cfg: &Config) -> anyhow::Result<()> {
@@ -46,33 +84,19 @@ async fn run_once(cfg: &Config) -> anyhow::Result<()> {
         let t = tick as f64;
         let now = Utc::now().to_rfc3339();
 
-        // ---- battery ----
+        // ---- batteries ---- (two nodes, so multi-device handling is exercised)
         let soc = (72.0 + 12.0 * (t / 6.0).sin()).clamp(0.0, 100.0);
-        let current = -6.0 + 4.0 * (t / 4.0).cos();
-        let battery = json!({
-            "schema": "smores.telemetry.v1",
-            "node_id": "battery-node-01",
-            "subsystem": "battery",
-            "source": "mock",
-            "timestamp": now.clone(),
-            "data": {
-                "id": "house-1",
-                "name": "House Battery",
-                "soc_percent": (soc * 10.0).round() / 10.0,
-                "voltage_v": ((12.2 + soc / 100.0 * 1.4) * 100.0).round() / 100.0,
-                "current_a": (current * 10.0).round() / 10.0,
-                "temp_c": 28.0,
-                "charging_state": if current >= 0.0 { "charging" } else { "discharging" }
-            }
-        });
-        client
-            .publish(
-                format!("{base}/battery-node-01/telemetry/battery"),
-                QoS::AtLeastOnce,
-                false,
-                battery.to_string(),
-            )
-            .await?;
+        for battery in batteries(t, soc, &now) {
+            let node = battery["node_id"].as_str().unwrap_or_default();
+            client
+                .publish(
+                    format!("{base}/{node}/telemetry/battery"),
+                    QoS::AtLeastOnce,
+                    false,
+                    battery.to_string(),
+                )
+                .await?;
+        }
 
         // ---- tanks ----
         let fresh = (90.0 - t).rem_euclid(100.0);
@@ -124,7 +148,7 @@ async fn run_once(cfg: &Config) -> anyhow::Result<()> {
 
         // ---- health (every ~9s) ----
         if tick % 3 == 0 {
-            for node in ["battery-node-01", "tank-node-01", "tpms-node-01"] {
+            for node in ["battery-node-01", "battery-node-02", "tank-node-01", "tpms-node-01"] {
                 let health = json!({
                     "schema": "smores.health.v1",
                     "node_id": node,

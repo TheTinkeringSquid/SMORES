@@ -111,9 +111,16 @@ Each subsystem defines its own `data` shape. Milestone 1 implements **battery,
 tanks, tpms**. Others are reserved (listed for forward planning) and may be
 stored as unknown until implemented.
 
+**Several devices of the same type.** A device is identified by its `node_id`
+*plus* its logical id (`id` for batteries and tanks, `position` for wheels), so
+two nodes may reuse the same logical id. Consumers must keep each device
+separately. A new message replaces only that device's previous reading, or, for
+the array payloads (`tanks`, `tpms`), that node's previous list.
+
 ### 5.1 `battery`
 
-Single battery/bank per envelope (use distinct `node_id`s for multiple banks).
+Single battery/bank per envelope. For multiple banks, publish one envelope per
+bank, from separate nodes or from one node using distinct `id`s.
 
 ```json
 {
@@ -130,7 +137,7 @@ Single battery/bank per envelope (use distinct `node_id`s for multiple banks).
 
 | Field | Type | Req | Notes |
 |-------|------|-----|-------|
-| `id` | string | ✓ | Logical battery id. |
+| `id` | string | ✓ | Logical battery id, unique within the node. |
 | `name` | string |  | Human label. |
 | `voltage_v` | number | ✓ | Terminal voltage. |
 | `soc_percent` | number |  | State of charge 0–100. |
@@ -156,7 +163,7 @@ A node may report several tanks at once → `tanks` is an **array**.
 | Field | Type | Req | Notes |
 |-------|------|-----|-------|
 | `tanks[]` | array | ✓ | One entry per tank. |
-| `tanks[].id` | string | ✓ | Logical tank id. |
+| `tanks[].id` | string | ✓ | Logical tank id, unique within the node. |
 | `tanks[].kind` | enum | ✓ | `fresh` \| `gray` \| `black` \| `propane` \| `fuel`. |
 | `tanks[].level_percent` | number | ✓ | 0–100. |
 | `tanks[].name` | string |  | Human label. |
@@ -268,7 +275,7 @@ backend alert engine (Phase 2).
 | `subsystem` | string |  | Affected subsystem. |
 | `node_id` | string |  | Originating/affected node. |
 | `id` | string |  | Stable id for dedupe/ack. |
-| `active` | boolean |  | `true` raise, `false` clears the same `code`/`id`. |
+| `active` | boolean |  | `true` raise, `false` clears the same `id` (or, without ids, the same `code` + `subsystem` + `node_id`). |
 | `timestamp` | string | ✓ | UTC RFC 3339. |
 
 ---
