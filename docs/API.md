@@ -87,7 +87,9 @@ backend-derived by the alert engine.
 
 ### `GET /history`
 Trend history for one subsystem+metric, sampled into SQLite every 10s. Returns
-`[]` if history persistence is disabled (DB failed to open).
+`[]` if history persistence is disabled (DB failed to open). When more than
+`limit` points match, the newest `limit` are returned. Points are always in time
+order, oldest first.
 
 Query params: `subsystem` (default `battery`), `metric` (default `soc_percent`),
 `since` (RFC 3339, default epoch), `limit` (default 500, max 5000). Metric keys:
