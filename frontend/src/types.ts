@@ -13,7 +13,16 @@ export type TankKind = "fresh" | "gray" | "black" | "propane" | "fuel";
 export type NodeStatus = "online" | "degraded" | "offline";
 export type Severity = "info" | "warning" | "critical";
 
-export interface Battery {
+/** Where a device's reading came from. Devices are unique by node_id + their
+ *  own id (battery/tank id, wheel position), not by that id alone. */
+export interface DeviceReading {
+  node_id: string;
+  source: Source;
+  timestamp: string;
+  stale: boolean;
+}
+
+export interface Battery extends DeviceReading {
   id: string;
   name?: string;
   voltage_v: number;
@@ -22,16 +31,14 @@ export interface Battery {
   power_w?: number;
   temp_c?: number;
   charging_state?: ChargingState;
-  node_id: string;
-  source: Source;
-  timestamp: string;
-  stale: boolean;
 }
 export interface BatteryResponse {
+  /** First entry of `batteries`; kept by the API for older clients. */
   battery: Battery | null;
+  batteries: Battery[];
 }
 
-export interface Tank {
+export interface Tank extends DeviceReading {
   id: string;
   name?: string;
   kind: TankKind;
@@ -46,7 +53,7 @@ export interface TanksResponse {
   stale: boolean;
 }
 
-export interface TpmsSensor {
+export interface TpmsSensor extends DeviceReading {
   position: string;
   pressure_kpa: number;
   temp_c?: number;

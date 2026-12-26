@@ -1,9 +1,9 @@
 //! In-memory latest-state store plus the alert-threshold engine. Holds the most
-//! recent reading per subsystem (with a `received_at` stamp for staleness), a
-//! per-node registry, and the active alert list. Persistence (SQLite) is a
-//! later Milestone-2 slice.
+//! recent reading per device (with a `received_at` stamp for staleness), a
+//! per-node registry, and the active alert list. Persistence (SQLite) lives in
+//! `history.rs`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use serde_json::Value;
@@ -44,16 +44,22 @@ pub struct NodeRecord {
     pub health: Option<Health>,
 }
 
-/// The latest known state of the whole rig.
+/// The latest known state of the whole rig. Several devices may report the same
+/// subsystem, so each is kept under its own key (schema §5). Ordered maps keep
+/// the API's device order stable between requests.
 #[derive(Debug, Default)]
 pub struct Store {
-    pub battery: Option<Stamped<Battery>>,
-    pub tanks: Option<Stamped<Vec<Tank>>>,
-    pub tpms: Option<Stamped<Vec<TpmsSensor>>>,
+    /// Keyed by (node_id, battery id).
+    pub batteries: BTreeMap<(String, String), Stamped<Battery>>,
+    /// Keyed by node_id; each report is that node's full list of tanks.
+    pub tanks: BTreeMap<String, Stamped<Vec<Tank>>>,
+    /// Keyed by node_id; each report is that receiver's full list of wheels.
+    pub tpms: BTreeMap<String, Stamped<Vec<TpmsSensor>>>,
     pub nodes: HashMap<String, NodeRecord>,
     pub alerts: Vec<Alert>,
     /// Telemetry for subsystems we don't model yet — never dropped (schema §1).
-    pub unknown: HashMap<String, Stamped<Value>>,
+    /// Keyed by (subsystem, node_id).
+    pub unknown: BTreeMap<(String, String), Stamped<Value>>,
 }
 
 #[derive(Debug)]
@@ -119,11 +125,12 @@ impl AppState {
             let now = Utc::now().to_rfc3339();
             let mut rows: Vec<HistoryRow> = Vec::new();
 
-            if let Some(b) = &store.battery {
+            for b in store.batteries.values() {
                 let push = |rows: &mut Vec<HistoryRow>, metric: &str, value: f64| {
                     rows.push(HistoryRow {
                         ts: now.clone(),
                         node_id: b.node_id.clone(),
+                        device_id: Some(b.data.id.clone()),
                         subsystem: "battery".to_string(),
                         metric: metric.to_string(),
                         value,
@@ -138,11 +145,12 @@ impl AppState {
                 }
             }
 
-            if let Some(t) = &store.tanks {
+            for t in store.tanks.values() {
                 for tank in &t.data {
                     rows.push(HistoryRow {
                         ts: now.clone(),
                         node_id: t.node_id.clone(),
+                        device_id: Some(tank.id.clone()),
                         subsystem: "tanks".to_string(),
                         metric: format!("level_percent:{}", tank.id),
                         value: tank.level_percent,
@@ -150,11 +158,12 @@ impl AppState {
                 }
             }
 
-            if let Some(tp) = &store.tpms {
+            for tp in store.tpms.values() {
                 for s in &tp.data {
                     rows.push(HistoryRow {
                         ts: now.clone(),
                         node_id: tp.node_id.clone(),
+                        device_id: Some(s.position.clone()),
                         subsystem: "tpms".to_string(),
                         metric: format!("pressure_kpa:{}", s.position),
                         value: s.pressure_kpa,
@@ -217,21 +226,33 @@ impl AppState {
         let event_key = subsystem.clone();
         match subsystem.as_str() {
             "battery" => match serde_json::from_value::<Battery>(data) {
-                Ok(b) => store.battery = Some(Stamped::new(b, node_id, source, timestamp)),
+                Ok(b) => {
+                    let key = (node_id.clone(), b.id.clone());
+                    let reading = Stamped::new(b, node_id, source, timestamp);
+                    store.batteries.insert(key, reading);
+                }
                 Err(e) => tracing::warn!("bad battery payload from {node_id}: {e}"),
             },
             "tanks" => match serde_json::from_value::<TanksPayload>(data) {
-                Ok(p) => store.tanks = Some(Stamped::new(p.tanks, node_id, source, timestamp)),
+                Ok(p) => {
+                    let key = node_id.clone();
+                    let reading = Stamped::new(p.tanks, node_id, source, timestamp);
+                    store.tanks.insert(key, reading);
+                }
                 Err(e) => tracing::warn!("bad tanks payload from {node_id}: {e}"),
             },
             "tpms" => match serde_json::from_value::<TpmsPayload>(data) {
-                Ok(p) => store.tpms = Some(Stamped::new(p.sensors, node_id, source, timestamp)),
+                Ok(p) => {
+                    let key = node_id.clone();
+                    let reading = Stamped::new(p.sensors, node_id, source, timestamp);
+                    store.tpms.insert(key, reading);
+                }
                 Err(e) => tracing::warn!("bad tpms payload from {node_id}: {e}"),
             },
             other => {
-                store
-                    .unknown
-                    .insert(other.to_string(), Stamped::new(data, node_id, source, timestamp));
+                let key = (other.to_string(), node_id.clone());
+                let reading = Stamped::new(data, node_id, source, timestamp);
+                store.unknown.insert(key, reading);
             }
         }
 
@@ -269,16 +290,19 @@ impl AppState {
     }
 
     /// Raise or clear an alert. `active: false` clears matching alerts (by `id`,
-    /// else `code`+`subsystem`); otherwise it is raised, deduped on the same key.
+    /// else `code`+`subsystem`+`node_id`); otherwise it is raised, deduped on the
+    /// same key. `node_id` is part of the key so that one device's alert never
+    /// replaces or clears another's.
     fn upsert(store: &mut Store, alert: Alert) {
         // Capture the dedupe key by value so the closure doesn't borrow `alert`,
         // which we move into the list below.
         let id = alert.id.clone();
         let code = alert.code.clone();
         let subsystem = alert.subsystem.clone();
+        let node_id = alert.node_id.clone();
         let key_matches = |a: &Alert| match (&id, &a.id) {
             (Some(x), Some(y)) => x == y,
-            _ => a.code == code && a.subsystem == subsystem,
+            _ => a.code == code && a.subsystem == subsystem && a.node_id == node_id,
         };
 
         store.alerts.retain(|a| !key_matches(a));
@@ -296,6 +320,7 @@ impl AppState {
         id: &str,
         severity: Severity,
         subsystem: Option<&str>,
+        node_id: &str,
         code: &str,
         message: String,
         active: bool,
@@ -305,7 +330,7 @@ impl AppState {
             id: Some(id.to_string()),
             severity,
             subsystem: subsystem.map(|s| s.to_string()),
-            node_id: None,
+            node_id: Some(node_id.to_string()),
             code: code.to_string(),
             message,
             active: Some(active),
@@ -322,88 +347,188 @@ impl AppState {
         node_stale: &HashMap<String, i64>,
         default_stale: i64,
     ) {
-        // Battery: low state of charge.
-        let soc = store.battery.as_ref().and_then(|b| b.data.soc_percent);
-        if let Some(soc) = soc {
-            Self::upsert(
-                store,
-                Self::derived(
-                    "thr-low-soc",
-                    Severity::Warning,
-                    Some("battery"),
-                    "LOW_SOC",
-                    format!(
-                        "House battery SOC {soc:.0}% below {:.0}%",
-                        thresholds.low_soc_percent
-                    ),
-                    soc < thresholds.low_soc_percent,
-                ),
-            );
+        // Alert ids carry the node and device, so each device raises and clears
+        // its own alert.
+        let mut derived: Vec<Alert> = Vec::new();
+
+        // Batteries: low state of charge.
+        for b in store.batteries.values() {
+            let Some(soc) = b.data.soc_percent else {
+                continue;
+            };
+            let label = match &b.data.name {
+                Some(name) => name.clone(),
+                None => format!("Battery {}", b.data.id),
+            };
+            derived.push(Self::derived(
+                &format!("thr-low-soc:{}:{}", b.node_id, b.data.id),
+                Severity::Warning,
+                Some("battery"),
+                &b.node_id,
+                "LOW_SOC",
+                format!("{label} SOC {soc:.0}% below {:.0}%", thresholds.low_soc_percent),
+                soc < thresholds.low_soc_percent,
+            ));
         }
 
         // Tanks: gray/black above the high mark.
-        let tanks = store.tanks.as_ref().map(|s| s.data.clone());
-        if let Some(tanks) = tanks {
-            for t in tanks {
+        for node in store.tanks.values() {
+            for t in &node.data {
                 if matches!(t.kind, TankKind::Gray | TankKind::Black) {
                     let label = t.name.clone().unwrap_or_else(|| format!("{:?}", t.kind));
-                    Self::upsert(
-                        store,
-                        Self::derived(
-                            &format!("thr-high-tank-{}", t.id),
-                            Severity::Warning,
-                            Some("tanks"),
-                            "HIGH_TANK",
-                            format!("{label} tank {:.0}% full", t.level_percent),
-                            t.level_percent > thresholds.high_tank_percent,
-                        ),
-                    );
+                    derived.push(Self::derived(
+                        &format!("thr-high-tank:{}:{}", node.node_id, t.id),
+                        Severity::Warning,
+                        Some("tanks"),
+                        &node.node_id,
+                        "HIGH_TANK",
+                        format!("{label} tank {:.0}% full", t.level_percent),
+                        t.level_percent > thresholds.high_tank_percent,
+                    ));
                 }
             }
         }
 
         // TPMS: low pressure or a node-reported alarm.
-        let sensors = store.tpms.as_ref().map(|s| s.data.clone());
-        if let Some(sensors) = sensors {
-            for s in sensors {
+        for node in store.tpms.values() {
+            for s in &node.data {
                 let active = s.alarm.unwrap_or(false) || s.pressure_kpa < thresholds.low_pressure_kpa;
                 let pos = s.position.replace('_', " ");
-                Self::upsert(
-                    store,
-                    Self::derived(
-                        &format!("thr-low-pressure-{}", s.position),
-                        Severity::Critical,
-                        Some("tpms"),
-                        "LOW_PRESSURE",
-                        format!("{pos} tire pressure {:.0} kPa low", s.pressure_kpa),
-                        active,
-                    ),
-                );
+                derived.push(Self::derived(
+                    &format!("thr-low-pressure:{}:{}", node.node_id, s.position),
+                    Severity::Critical,
+                    Some("tpms"),
+                    &node.node_id,
+                    "LOW_PRESSURE",
+                    format!("{pos} tire pressure {:.0} kPa low", s.pressure_kpa),
+                    active,
+                ));
             }
         }
 
         // Nodes: offline past their (possibly per-node) stale window.
         let now = Utc::now();
-        let offline: Vec<(String, bool)> = store
-            .nodes
-            .values()
-            .map(|n| {
-                let limit = node_stale.get(&n.node_id).copied().unwrap_or(default_stale);
-                (n.node_id.clone(), (now - n.last_seen).num_seconds() > limit)
-            })
-            .collect();
-        for (id, off) in offline {
-            Self::upsert(
-                store,
-                Self::derived(
-                    &format!("node-offline-{id}"),
-                    Severity::Warning,
-                    None,
-                    "NODE_OFFLINE",
-                    format!("Node {id} is offline"),
-                    off,
-                ),
-            );
+        for n in store.nodes.values() {
+            let limit = node_stale.get(&n.node_id).copied().unwrap_or(default_stale);
+            derived.push(Self::derived(
+                &format!("node-offline-{}", n.node_id),
+                Severity::Warning,
+                None,
+                &n.node_id,
+                "NODE_OFFLINE",
+                format!("Node {} is offline", n.node_id),
+                (now - n.last_seen).num_seconds() > limit,
+            ));
         }
+
+        for alert in derived {
+            Self::upsert(store, alert);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app() -> AppState {
+        let thresholds = Thresholds::default();
+        AppState::new(15, thresholds, HashMap::new(), None, "test".into(), Vec::new())
+    }
+
+    fn envelope(node: &str, subsystem: &str, data: Value) -> TelemetryEnvelope {
+        serde_json::from_value(json!({
+            "schema": "smores.telemetry.v1", "node_id": node, "subsystem": subsystem,
+            "source": "mock", "timestamp": Utc::now(), "data": data,
+        }))
+        .unwrap()
+    }
+
+    fn battery(node: &str, id: &str, soc: f64) -> TelemetryEnvelope {
+        let data = json!({ "id": id, "voltage_v": 12.5, "soc_percent": soc });
+        envelope(node, "battery", data)
+    }
+
+    async fn alerts(state: &AppState, code: &str) -> Vec<(Option<String>, String)> {
+        let store = state.inner.read().await;
+        let matching = store.alerts.iter().filter(|a| a.code == code);
+        matching.map(|a| (a.node_id.clone(), a.id.clone().unwrap_or_default())).collect()
+    }
+
+    #[tokio::test]
+    async fn batteries_are_kept_apart_and_updated_in_place() {
+        let state = app();
+        state.apply_envelope(battery("n1", "house", 80.0)).await;
+        state.apply_envelope(battery("n2", "house", 90.0)).await;
+        state.apply_envelope(battery("n2", "chassis", 95.0)).await;
+        state.apply_envelope(battery("n1", "house", 79.0)).await;
+
+        let store = state.inner.read().await;
+        let soc: Vec<_> = store
+            .batteries
+            .iter()
+            .map(|((node, id), b)| (node.as_str(), id.as_str(), b.data.soc_percent.unwrap()))
+            .collect();
+        assert_eq!(
+            soc,
+            [("n1", "house", 79.0), ("n2", "chassis", 95.0), ("n2", "house", 90.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn unmodelled_subsystems_are_kept_per_node() {
+        let state = app();
+        state.apply_envelope(envelope("n1", "solar", json!({ "power_w": 1 }))).await;
+        state.apply_envelope(envelope("n2", "solar", json!({ "power_w": 2 }))).await;
+        assert_eq!(state.inner.read().await.unknown.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_battery_raises_and_clears_its_own_alert() {
+        let state = app();
+        state.apply_envelope(battery("n1", "house", 20.0)).await;
+        state.apply_envelope(battery("n2", "house", 30.0)).await;
+        assert_eq!(alerts(&state, "LOW_SOC").await.len(), 2);
+
+        // A healthy reading from one battery must not clear the other's alert.
+        state.apply_envelope(battery("n1", "house", 90.0)).await;
+        assert_eq!(
+            alerts(&state, "LOW_SOC").await,
+            [(Some("n2".to_string()), "thr-low-soc:n2:house".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn same_tank_id_and_wheel_position_on_two_nodes_alert_separately() {
+        let state = app();
+        for node in ["n1", "n2"] {
+            let tanks = json!({ "tanks": [{ "id": "gray-1", "kind": "gray", "level_percent": 99.0 }] });
+            state.apply_envelope(envelope(node, "tanks", tanks)).await;
+            let wheels = json!({ "sensors": [{ "position": "rear_left", "pressure_kpa": 100.0 }] });
+            state.apply_envelope(envelope(node, "tpms", wheels)).await;
+        }
+        assert_eq!(alerts(&state, "HIGH_TANK").await.len(), 2);
+        assert_eq!(alerts(&state, "LOW_PRESSURE").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn published_alerts_without_an_id_are_matched_per_node() {
+        let state = app();
+        let alert = |node: &str, active: bool| -> Alert {
+            serde_json::from_value(json!({
+                "schema": "smores.alert.v1", "severity": "warning", "subsystem": "battery",
+                "node_id": node, "code": "OVER_TEMP", "message": "hot", "active": active,
+                "timestamp": Utc::now(),
+            }))
+            .unwrap()
+        };
+        state.apply_alert(alert("n1", true)).await;
+        state.apply_alert(alert("n2", true)).await;
+        state.apply_alert(alert("n1", false)).await;
+        assert_eq!(
+            alerts(&state, "OVER_TEMP").await,
+            [(Some("n2".to_string()), String::new())]
+        );
     }
 }

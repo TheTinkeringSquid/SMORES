@@ -8,7 +8,7 @@ import {
   useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import type { HistoryPoint } from "./types";
+import type { AppConfig, HistoryPoint } from "./types";
 
 const BASE: string =
   import.meta.env.VITE_API_BASE ?? "http://localhost:8080/api/v1";
@@ -30,15 +30,30 @@ export function useApi<T>(key: string, path: string): UseQueryResult<T, Error> {
   });
 }
 
-/** Trend history for one subsystem+metric, polled for the sparklines. */
+/** Turn a node id into its configured display name, or the id if it has none. */
+export function useNodeName(): (nodeId: string) => string {
+  const nodes = useApi<AppConfig>("config", "/config").data?.nodes ?? [];
+  return (nodeId) => nodes.find((n) => n.id === nodeId)?.name ?? nodeId;
+}
+
+/** Trend history for one device's metric, polled for the sparklines. */
 export function useHistory(
   subsystem: string,
   metric: string,
+  nodeId: string,
+  deviceId: string,
   limit = 60,
 ): UseQueryResult<HistoryPoint[], Error> {
-  const path = `/history?subsystem=${encodeURIComponent(subsystem)}&metric=${encodeURIComponent(metric)}&limit=${limit}`;
+  const params = new URLSearchParams({
+    subsystem,
+    metric,
+    node_id: nodeId,
+    device_id: deviceId,
+    limit: String(limit),
+  });
+  const path = `/history?${params}`;
   return useQuery<HistoryPoint[], Error>({
-    queryKey: ["history", subsystem, metric],
+    queryKey: ["history", subsystem, metric, nodeId, deviceId],
     queryFn: ({ signal }) => getJson<HistoryPoint[]>(path, signal),
     refetchInterval: 15000,
   });

@@ -30,6 +30,12 @@ subsystems = ["battery"]
 stale_after_seconds = 15
 
 [[nodes]]
+id = "battery-node-02"
+name = "Chassis Battery Monitor"
+subsystems = ["battery"]
+stale_after_seconds = 15
+
+[[nodes]]
 id = "tank-node-01"
 name = "Tank Sensors"
 subsystems = ["tanks"]
