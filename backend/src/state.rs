@@ -50,6 +50,7 @@ pub struct Store {
     pub battery: Option<Stamped<Battery>>,
     pub tanks: Option<Stamped<Vec<Tank>>>,
     pub tpms: Option<Stamped<Vec<TpmsSensor>>>,
+    pub solar: Option<Stamped<Solar>>,
     pub nodes: HashMap<String, NodeRecord>,
     pub alerts: Vec<Alert>,
     /// Telemetry for subsystems we don't model yet — never dropped (schema §1).
@@ -68,7 +69,7 @@ pub struct AppState {
     /// Optional SQLite history (None if the DB failed to open).
     pub history: Option<History>,
     /// Broadcasts the key of whatever just changed (`battery`/`tanks`/`tpms`/
-    /// `nodes`/`alerts`) to SSE subscribers, so the dashboard can refetch on
+    /// `solar`/`nodes`/`alerts`) to SSE subscribers, so the dashboard can refetch on
     /// change instead of only on a timer.
     pub events: broadcast::Sender<String>,
     /// System display name (from config).
@@ -161,6 +162,16 @@ impl AppState {
                     });
                 }
             }
+
+            if let Some(s) = &store.solar {
+                rows.push(HistoryRow {
+                    ts: now.clone(),
+                    node_id: s.node_id.clone(),
+                    subsystem: "solar".to_string(),
+                    metric: "pv_power_w".to_string(),
+                    value: s.data.pv_power_w,
+                });
+            }
             rows
         };
         history.insert(&rows).await;
@@ -227,6 +238,10 @@ impl AppState {
             "tpms" => match serde_json::from_value::<TpmsPayload>(data) {
                 Ok(p) => store.tpms = Some(Stamped::new(p.sensors, node_id, source, timestamp)),
                 Err(e) => tracing::warn!("bad tpms payload from {node_id}: {e}"),
+            },
+            "solar" => match serde_json::from_value::<Solar>(data) {
+                Ok(s) => store.solar = Some(Stamped::new(s, node_id, source, timestamp)),
+                Err(e) => tracing::warn!("bad solar payload from {node_id}: {e}"),
             },
             other => {
                 store
@@ -405,5 +420,68 @@ impl AppState {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state() -> AppState {
+        AppState::new(
+            15,
+            Thresholds::default(),
+            HashMap::new(),
+            None,
+            "test".to_string(),
+            Vec::new(),
+        )
+    }
+
+    fn solar_envelope(data: Value) -> TelemetryEnvelope {
+        serde_json::from_value(json!({
+            "schema": "smores.telemetry.v1",
+            "node_id": "solar-node-01",
+            "subsystem": "solar",
+            "source": "mqtt",
+            "timestamp": "2026-06-18T20:00:00Z",
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn solar_is_typed_and_announced() {
+        let state = state();
+        let mut events = state.events.subscribe();
+        state
+            .apply_envelope(solar_envelope(json!({
+                "id": "solar-1", "pv_power_w": 288.0, "charge_state": "bulk"
+            })))
+            .await;
+
+        let store = state.inner.read().await;
+        let solar = store.solar.as_ref().expect("solar stored");
+        assert_eq!(solar.node_id, "solar-node-01");
+        assert_eq!(solar.data.pv_power_w, 288.0);
+        assert_eq!(solar.data.charge_state, Some(SolarChargeState::Bulk));
+        assert!(!store.unknown.contains_key("solar"));
+        assert_eq!(events.recv().await.unwrap(), "solar");
+    }
+
+    #[tokio::test]
+    async fn bad_solar_payload_keeps_last_reading() {
+        let state = state();
+        state
+            .apply_envelope(solar_envelope(json!({ "id": "solar-1", "pv_power_w": 100.0 })))
+            .await;
+        // Missing the required `pv_power_w`.
+        state
+            .apply_envelope(solar_envelope(json!({ "id": "solar-1" })))
+            .await;
+
+        let store = state.inner.read().await;
+        assert_eq!(store.solar.as_ref().unwrap().data.pv_power_w, 100.0);
     }
 }

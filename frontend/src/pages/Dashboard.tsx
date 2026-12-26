@@ -1,6 +1,7 @@
 import { useApi, useLiveUpdates } from "../api";
 import type { SystemHealth } from "../types";
 import { BatteryCard } from "../components/BatteryCard";
+import { SolarCard } from "../components/SolarCard";
 import { TanksCard } from "../components/TanksCard";
 import { TpmsCard } from "../components/TpmsCard";
 import { AlertsCard } from "../components/AlertsCard";
@@ -22,6 +23,7 @@ export function Dashboard() {
       )}
       <div className="grid">
         <BatteryCard />
+        <SolarCard />
         <TanksCard />
         <TpmsCard />
         <AlertsCard />

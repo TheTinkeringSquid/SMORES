@@ -113,6 +113,40 @@ pub struct TpmsPayload {
     pub sensors: Vec<TpmsSensor>,
 }
 
+/// What the solar charge controller is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SolarChargeState {
+    Off,
+    Bulk,
+    Absorption,
+    Float,
+    Equalize,
+    Fault,
+    Unknown,
+}
+
+/// `solar` subsystem payload (one charge controller). Telemetry only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Solar {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub pv_power_w: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pv_voltage_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pv_current_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_voltage_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_current_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_today_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_state: Option<SolarChargeState>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeStatus {

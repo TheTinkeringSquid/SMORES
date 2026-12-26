@@ -55,7 +55,7 @@ export function useLiveUpdates(): void {
       const key = (e as MessageEvent).data;
       qc.invalidateQueries({ queryKey: [key] });
       qc.invalidateQueries({ queryKey: ["health"] });
-      if (key === "battery" || key === "tanks") {
+      if (key === "battery" || key === "tanks" || key === "solar") {
         qc.invalidateQueries({ queryKey: ["history"] });
       }
     });

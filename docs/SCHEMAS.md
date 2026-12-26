@@ -34,6 +34,7 @@ Units are encoded in the field name suffix. SI unless noted.
 | `_v` | volts | `voltage_v` |
 | `_a` | amperes (signed; **+ = charging/in, − = load/out**) | `current_a` |
 | `_w` | watts | `power_w` |
+| `_wh` | watt-hours | `yield_today_wh` |
 | `_c` | degrees Celsius | `temp_c` |
 | `_percent` | 0–100 | `soc_percent` |
 | `_kpa` | kilopascals (pressure canonical unit) | `pressure_kpa` |
@@ -107,8 +108,8 @@ format.
 
 ## 5. Subsystem `data` payloads
 
-Each subsystem defines its own `data` shape. Milestone 1 implements **battery,
-tanks, tpms**. Others are reserved (listed for forward planning) and may be
+Each subsystem defines its own `data` shape. Implemented so far: **battery,
+tanks, tpms, solar**. Others are reserved (listed for forward planning) and may be
 stored as unknown until implemented.
 
 ### 5.1 `battery`
@@ -186,14 +187,45 @@ A receiver node typically reports all wheels → `sensors` is an **array**.
 | `sensors[].sensor_battery_percent` | number |  | TPMS sender battery. |
 | `sensors[].alarm` | boolean |  | Node-side fast alarm flag (fault/leak). |
 
-### 5.4 Reserved subsystems (planned, not in M1)
+### 5.4 `solar`
+
+Single charge controller per envelope (use distinct `node_id`s for multiple
+controllers). Telemetry only: this payload reports what the controller is doing
+and defines no commands.
+
+```json
+{
+  "id": "solar-1",
+  "name": "Roof Solar",
+  "pv_power_w": 288.0,
+  "pv_voltage_v": 36.0,
+  "pv_current_a": 8.0,
+  "battery_voltage_v": 13.2,
+  "charge_current_a": 21.2,
+  "yield_today_wh": 1240,
+  "charge_state": "bulk"
+}
+```
+
+| Field | Type | Req | Notes |
+|-------|------|-----|-------|
+| `id` | string | ✓ | Logical charge controller id. |
+| `name` | string |  | Human label. |
+| `pv_power_w` | number | ✓ | Power from the panels, ≥ 0. Report `0` at night. |
+| `pv_voltage_v` | number |  | Panel (array) voltage at the controller input. |
+| `pv_current_a` | number |  | Panel (array) current at the controller input. |
+| `battery_voltage_v` | number |  | Voltage at the controller's battery terminals. |
+| `charge_current_a` | number |  | Controller output current (+ = into the battery/loads). Not the battery's net current, which is `battery.current_a`. |
+| `yield_today_wh` | number |  | Energy harvested today; resets when the controller starts a new day. |
+| `charge_state` | enum |  | `off` \| `bulk` \| `absorption` \| `float` \| `equalize` \| `fault` \| `unknown`. Map any other controller state to `unknown`. |
+
+### 5.5 Reserved subsystems (planned, not yet implemented)
 
 Named now so node authors stay consistent; each gets a `data` shape here before
 it is implemented. Until then the backend stores them as `unknown` (never
 dropped, per §1) and the dashboard may show a generic card.
 
-`solar`, `inverter`, `shore_power`, `ems`, `generator`, `water`, `hvac`,
-`fans`, `fridge`, `safety`, `leveling`, `slides`, `awning`, `chassis`,
+`inverter`, `shore_power`, `ems`, `generator`, `water`, `hvac`, `fans`, `fridge`, `safety`, `leveling`, `slides`, `awning`, `chassis`,
 `powertrain`, `lighting`, `connectivity`, `cameras`, `infotainment`,
 `location`, `security`, `appliances`.
 
@@ -297,6 +329,13 @@ mosquitto_pub -h mqtt -t smores/v1/tpms-node-01/telemetry/tpms -m '{
   "schema":"smores.telemetry.v1","node_id":"tpms-node-01","subsystem":"tpms",
   "source":"mqtt","timestamp":"2026-06-18T20:00:00Z",
   "data":{"sensors":[{"position":"rear_left","pressure_kpa":448.0,"temp_c":41.0,"alarm":true}]}
+}'
+
+# Solar charge controller
+mosquitto_pub -h mqtt -t smores/v1/solar-node-01/telemetry/solar -m '{
+  "schema":"smores.telemetry.v1","node_id":"solar-node-01","subsystem":"solar",
+  "source":"mqtt","timestamp":"2026-06-18T20:00:00Z",
+  "data":{"id":"solar-1","name":"Roof Solar","pv_power_w":288.0,"pv_voltage_v":36.0,"pv_current_a":8.0,"yield_today_wh":1240,"charge_state":"bulk"}
 }'
 
 # Alert

@@ -40,3 +40,9 @@ id = "tpms-node-01"
 name = "Tire Pressure Monitor"
 subsystems = ["tpms"]
 stale_after_seconds = 20
+
+[[nodes]]
+id = "solar-node-01"
+name = "Solar Charge Controller"
+subsystems = ["solar"]
+stale_after_seconds = 30
