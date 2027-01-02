@@ -94,6 +94,14 @@ Query params: `subsystem` (default `battery`), `metric` (default `soc_percent`),
 `soc_percent` / `voltage_v` / `current_a` (battery), `level_percent:<tank_id>`
 (tanks), `pressure_kpa:<position>` (tpms).
 
+Returns the **most recent** `limit` points, oldest-first in **sampling order**
+(the order the hub took them), not sorted by `ts`. `ts` is the hub's wall clock
+at sampling time. The hub may boot with no battery-backed clock and no internet,
+so its clock can jump when it later syncs: after a backward jump, `ts` can go
+backwards mid-series, and a forward jump leaves a gap in `ts`. The points stay
+in sampling order either way. `since` filters on `ts`, so treat it as
+best-effort across a clock jump.
+
 ```
 GET /history?subsystem=battery&metric=soc_percent&limit=200
 ```

@@ -111,12 +111,19 @@ impl AppState {
     /// builds rows under a read lock, then writes outside the lock (no I/O while
     /// the store is locked).
     pub async fn sample(&self) {
+        self.sample_at(Utc::now()).await;
+    }
+
+    /// [`Self::sample`] with the wall-clock time passed in, so tests can fake a
+    /// clock jump. `now` only labels the rows; their order in the history comes
+    /// from insert order (see `History::query`).
+    pub async fn sample_at(&self, now: Timestamp) {
         let Some(history) = &self.history else {
             return;
         };
         let rows = {
             let store = self.inner.read().await;
-            let now = Utc::now().to_rfc3339();
+            let now = now.to_rfc3339();
             let mut rows: Vec<HistoryRow> = Vec::new();
 
             if let Some(b) = &store.battery {
@@ -405,5 +412,66 @@ impl AppState {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    async fn set_soc(state: &AppState, soc: f64) {
+        let battery: Battery = serde_json::from_value(serde_json::json!({
+            "id": "house-1", "voltage_v": 12.7, "soc_percent": soc
+        }))
+        .unwrap();
+        state.inner.write().await.battery = Some(Stamped::new(
+            battery,
+            "battery-node-01".to_string(),
+            Source::Mock,
+            Utc::now(),
+        ));
+    }
+
+    /// The hub boots with a clock a year fast, samples twice, then syncs and the
+    /// wall clock jumps back. The trend must still come back in sampling order.
+    #[tokio::test]
+    async fn sampler_trend_survives_backward_clock_jump() {
+        let path = std::env::temp_dir().join(format!(
+            "smores-test-{}-sampler-jump.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let history = History::connect(path.to_str().unwrap()).await.unwrap();
+        let state = AppState::new(
+            15,
+            Thresholds::default(),
+            HashMap::new(),
+            Some(history.clone()),
+            "test".to_string(),
+            Vec::new(),
+        );
+
+        let wrong = Utc.with_ymd_and_hms(2027, 6, 18, 20, 0, 0).unwrap();
+        let synced = wrong - Duration::days(365);
+        let clock = [
+            wrong,
+            wrong + Duration::seconds(10),
+            synced,
+            synced + Duration::seconds(10),
+        ];
+        for (i, now) in clock.iter().enumerate() {
+            set_soc(&state, 80.0 - i as f64).await;
+            state.sample_at(*now).await;
+        }
+
+        let pts = history
+            .query("battery", "soc_percent", "1970-01-01T00:00:00Z", 60)
+            .await;
+        let values: Vec<f64> = pts.iter().map(|p| p.value).collect();
+        assert_eq!(values, vec![80.0, 79.0, 78.0, 77.0]);
+        // The stored ts really does go backwards: order comes from insert id.
+        assert!(pts[2].ts < pts[1].ts);
+        let _ = std::fs::remove_file(path);
     }
 }
