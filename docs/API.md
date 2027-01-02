@@ -11,7 +11,8 @@ returns typed views, each subsystem reading carrying `node_id`, `source`,
 ## Endpoints
 
 ### `GET /health`
-System summary and liveness.
+System summary and liveness. `node_count` includes declared nodes that are
+still `waiting`; `online_nodes` counts only nodes whose liveness is `online`.
 ```json
 {
   "status": "ok",
@@ -60,12 +61,30 @@ All monitored wheels from the latest TPMS report. `pressure_kpa` is canonical
 ```
 
 ### `GET /nodes`
-The node registry with liveness (per-node stale windows from `smores.toml`).
+The node registry: every node declared in `smores.toml`, plus every undeclared
+node heard from since startup, sorted by `node_id`. Liveness rules are in
+[`SCHEMAS.md` §6](./SCHEMAS.md).
+
+| Field | Notes |
+|-------|-------|
+| `node_id` | |
+| `name` | From `smores.toml`; `null` for undeclared nodes. |
+| `declared` | `false` for a node that reports without being in `smores.toml`. |
+| `liveness` | `waiting` \| `online` \| `offline`. |
+| `stale_after_seconds` | The node's window (the default for undeclared nodes). |
+| `last_seen` | Backend wall-clock time of the last sign of life; `null` if none yet. For display only. |
+| `last_seen_age_s` | Seconds since the last sign of life, on the backend's monotonic clock; `null` if none yet. Use this, not `last_seen`, to show "12s ago": it does not depend on the backend's and browser's clocks agreeing. |
+| `subsystems` | Subsystems declared in `smores.toml`, plus any others this node has sent telemetry for. |
+| `firmware_version` | From the last health message, if any. |
+| `status` | Self-reported `status` from the last health message, if any. |
+
 ```json
 [
   {
-    "node_id": "battery-node-01", "last_seen": "2026-06-18T20:00:00Z",
-    "online": true, "subsystems": ["battery"],
+    "node_id": "battery-node-01", "name": "House Battery Monitor",
+    "declared": true, "liveness": "online", "stale_after_seconds": 15,
+    "last_seen": "2026-06-18T20:00:00Z", "last_seen_age_s": 3,
+    "subsystems": ["battery"],
     "firmware_version": "0.1.0-mock", "status": "online"
   }
 ]
@@ -107,7 +126,9 @@ GET /history?subsystem=battery&metric=soc_percent&limit=200
 ### `GET /stream`
 Server-sent events. Emits an `update` event whose `data` is the key of the
 subsystem that just changed (`battery` / `tanks` / `tpms` / `nodes` / `alerts`).
-The dashboard refetches the matching data on receipt; the 15s query poll is the
+`nodes` is sent on every health message and whenever any node's liveness
+changes; a liveness change to or from `offline` also sends `alerts`. The
+dashboard refetches the matching data on receipt; the 15s query poll is the
 fallback if the stream drops.
 
 ```
@@ -141,7 +162,12 @@ live in `smores.toml` under `[thresholds]`.
 | `LOW_SOC` | warning | battery `soc_percent` < `low_soc_percent` |
 | `HIGH_TANK` | warning | gray/black tank `level_percent` > `high_tank_percent` |
 | `LOW_PRESSURE` | critical | tire `pressure_kpa` < `low_pressure_kpa`, or sensor `alarm` |
-| `NODE_OFFLINE` | warning | node silent past its `stale_after_seconds` |
+| `NODE_OFFLINE` | warning | node liveness is `offline` ([`SCHEMAS.md` §6](./SCHEMAS.md)) |
+
+Liveness is re-checked every 5 s, so a silent node is flagged up to 5 s after
+its window runs out. A self-reported `offline` health message is applied
+immediately. A declared node that never reports raises `NODE_OFFLINE` once its
+window has passed since startup.
 
 ## Configuration
 

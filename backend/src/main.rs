@@ -7,6 +7,7 @@ mod history;
 mod mock;
 mod models;
 mod mqtt;
+mod node_registry;
 mod state;
 
 use std::sync::Arc;
@@ -22,11 +23,6 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::load();
-    let node_stale = cfg
-        .nodes
-        .iter()
-        .map(|n| (n.id.clone(), n.stale_after_seconds))
-        .collect();
     // SQLite history for trend charts (optional — telemetry works without it).
     let db_path = std::env::var("SMORES_DB").unwrap_or_else(|_| "smores.db".to_string());
     let history = match history::History::connect(&db_path).await {
@@ -43,7 +39,6 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState::new(
         cfg.stale_after_secs,
         cfg.thresholds.clone(),
-        node_stale,
         history,
         cfg.system_name.clone(),
         cfg.nodes.clone(),
@@ -57,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(mock::run(cfg.clone()));
     }
 
-    // Alert engine tick: re-evaluate so node-offline alerts fire without telemetry.
+    // Liveness + alert re-check: windows run out even when no telemetry arrives.
     {
         let state = state.clone();
         tokio::spawn(async move {

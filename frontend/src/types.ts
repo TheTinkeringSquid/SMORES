@@ -12,6 +12,7 @@ export type ChargingState =
 export type TankKind = "fresh" | "gray" | "black" | "propane" | "fuel";
 export type NodeStatus = "online" | "degraded" | "offline";
 export type Severity = "info" | "warning" | "critical";
+export type Liveness = "waiting" | "online" | "offline";
 
 export interface Battery {
   id: string;
@@ -60,13 +61,20 @@ export interface TpmsResponse {
   stale: boolean;
 }
 
+/** One node from GET /nodes (docs/API.md). */
 export interface NodeView {
   node_id: string;
-  last_seen: string;
-  online: boolean;
+  name: string | null;
+  declared: boolean;
+  liveness: Liveness;
+  stale_after_seconds: number;
+  /** Backend wall-clock receive time; display only. */
+  last_seen: string | null;
+  /** Seconds since the last sign of life, on the backend's monotonic clock. */
+  last_seen_age_s: number | null;
   subsystems: string[];
-  firmware_version?: string | null;
-  status?: NodeStatus | null;
+  firmware_version: string | null;
+  status: NodeStatus | null;
 }
 
 export interface Alert {

@@ -1,7 +1,6 @@
 //! In-memory latest-state store plus the alert-threshold engine. Holds the most
-//! recent reading per subsystem (with a `received_at` stamp for staleness), a
-//! per-node registry, and the active alert list. Persistence (SQLite) is a
-//! later Milestone-2 slice.
+//! recent reading per subsystem, the node registry (liveness and staleness,
+//! see `node_registry.rs`), and the active alert list.
 
 use std::collections::HashMap;
 
@@ -12,16 +11,17 @@ use tokio::sync::{broadcast, RwLock};
 use crate::config::{NodeConfig, Thresholds};
 use crate::history::{History, HistoryRow};
 use crate::models::*;
+use crate::node_registry::{Change, Liveness, NodeRegistry, Now};
 
-/// A stored reading plus where/when it came from.
+/// A stored reading plus where it came from. Staleness is the node registry's
+/// job, keyed by `node_id` and subsystem.
 #[derive(Debug, Clone)]
 pub struct Stamped<T> {
     pub data: T,
     pub node_id: String,
     pub source: Source,
+    /// The node's reported time (display only, never used for staleness).
     pub timestamp: Timestamp,
-    /// When the backend received it (used for staleness; not the node's clock).
-    pub received_at: Timestamp,
 }
 
 impl<T> Stamped<T> {
@@ -31,40 +31,40 @@ impl<T> Stamped<T> {
             node_id,
             source,
             timestamp,
-            received_at: Utc::now(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct NodeRecord {
-    pub node_id: String,
-    pub last_seen: Timestamp,
-    pub subsystems: Vec<String>,
-    pub health: Option<Health>,
-}
-
 /// The latest known state of the whole rig.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Store {
     pub battery: Option<Stamped<Battery>>,
     pub tanks: Option<Stamped<Vec<Tank>>>,
     pub tpms: Option<Stamped<Vec<TpmsSensor>>>,
-    pub nodes: HashMap<String, NodeRecord>,
+    pub registry: NodeRegistry,
     pub alerts: Vec<Alert>,
     /// Telemetry for subsystems we don't model yet — never dropped (schema §1).
     pub unknown: HashMap<String, Stamped<Value>>,
 }
 
+impl Store {
+    fn new(registry: NodeRegistry) -> Self {
+        Self {
+            battery: None,
+            tanks: None,
+            tpms: None,
+            registry,
+            alerts: Vec::new(),
+            unknown: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub inner: RwLock<Store>,
-    /// Default stale window for readings and for nodes without an override.
-    pub stale_after_secs: i64,
     /// Alert-engine thresholds.
     pub thresholds: Thresholds,
-    /// Per-node stale overrides from the config registry.
-    pub node_stale: HashMap<String, i64>,
     /// Optional SQLite history (None if the DB failed to open).
     pub history: Option<History>,
     /// Broadcasts the key of whatever just changed (`battery`/`tanks`/`tpms`/
@@ -80,20 +80,20 @@ pub struct AppState {
 const MAX_ALERTS: usize = 200;
 
 impl AppState {
+    /// `stale_after_secs` is the default window for undeclared nodes; each
+    /// declared node in `nodes` has its own.
     pub fn new(
         stale_after_secs: i64,
         thresholds: Thresholds,
-        node_stale: HashMap<String, i64>,
         history: Option<History>,
         system_name: String,
         nodes: Vec<NodeConfig>,
     ) -> Self {
         let (events, _) = broadcast::channel(128);
+        let registry = NodeRegistry::new(&nodes, stale_after_secs, Now::real());
         Self {
-            inner: RwLock::default(),
-            stale_after_secs,
+            inner: RwLock::new(Store::new(registry)),
             thresholds,
-            node_stale,
             history,
             events,
             system_name,
@@ -166,44 +166,26 @@ impl AppState {
         history.insert(&rows).await;
     }
 
-    /// True if a reading's `received_at` is older than the default stale window.
-    pub fn is_stale(&self, received_at: Timestamp) -> bool {
-        (Utc::now() - received_at).num_seconds() > self.stale_after_secs
-    }
-
-    /// True if a node hasn't been heard from within its (possibly per-node) window.
-    pub fn is_node_stale(&self, node_id: &str, last_seen: Timestamp) -> bool {
-        let limit = self
-            .node_stale
-            .get(node_id)
-            .copied()
-            .unwrap_or(self.stale_after_secs);
-        (Utc::now() - last_seen).num_seconds() > limit
-    }
-
-    fn touch_node(store: &mut Store, node_id: &str, subsystem: Option<&str>, seen: Timestamp) {
-        let rec = store
-            .nodes
-            .entry(node_id.to_string())
-            .or_insert_with(|| NodeRecord {
-                node_id: node_id.to_string(),
-                last_seen: seen,
-                subsystems: Vec::new(),
-                health: None,
-            });
-        rec.last_seen = seen;
-        if let Some(sub) = subsystem {
-            if !rec.subsystems.iter().any(|s| s == sub) {
-                rec.subsystems.push(sub.to_string());
-            }
+    /// Push `nodes` if any liveness changed, and `alerts` if a change went to
+    /// or from offline (NODE_OFFLINE is the only liveness-driven alert).
+    fn notify_changes(&self, changes: &[Change]) {
+        if !changes.is_empty() {
+            self.notify("nodes");
+        }
+        if changes.iter().any(Change::touches_offline) {
+            self.notify("alerts");
         }
     }
 
     /// Parse and apply a telemetry envelope, then re-run the alert engine.
     /// Unrecognized subsystems are stored raw rather than dropped (schema §1).
     pub async fn apply_envelope(&self, env: TelemetryEnvelope) {
+        self.apply_envelope_at(env, Now::real()).await
+    }
+
+    pub async fn apply_envelope_at(&self, env: TelemetryEnvelope, now: Now) {
         let mut store = self.inner.write().await;
-        Self::touch_node(&mut store, &env.node_id, Some(&env.subsystem), env.timestamp);
+        let changes = store.registry.telemetry(&env.node_id, &env.subsystem, now);
 
         let TelemetryEnvelope {
             node_id,
@@ -235,22 +217,30 @@ impl AppState {
             }
         }
 
-        Self::evaluate(&mut store, &self.thresholds, &self.node_stale, self.stale_after_secs);
+        Self::evaluate(&mut store, &self.thresholds, now);
         drop(store);
         self.notify(&event_key);
         self.notify("alerts");
+        if !changes.is_empty() {
+            self.notify("nodes");
+        }
     }
 
     pub async fn apply_health(&self, health: Health) {
+        self.apply_health_at(health, Now::real()).await
+    }
+
+    /// Apply a node health message. An `offline` status (e.g. an MQTT Last
+    /// Will) takes the node offline at once, so the alert engine runs here too.
+    pub async fn apply_health_at(&self, health: Health, now: Now) {
         let mut store = self.inner.write().await;
-        let node_id = health.node_id.clone();
-        let seen = health.timestamp;
-        Self::touch_node(&mut store, &node_id, None, seen);
-        if let Some(rec) = store.nodes.get_mut(&node_id) {
-            rec.health = Some(health);
-        }
+        let changes = store.registry.health(health, now);
+        Self::evaluate(&mut store, &self.thresholds, now);
         drop(store);
         self.notify("nodes");
+        if changes.iter().any(Change::touches_offline) {
+            self.notify("alerts");
+        }
     }
 
     /// Apply an externally-published alert (from a node or `system/alerts`).
@@ -264,8 +254,15 @@ impl AppState {
     /// Periodic re-evaluation so node-offline alerts fire even when no telemetry
     /// is arriving.
     pub async fn tick(&self) {
+        self.tick_at(Now::real()).await
+    }
+
+    pub async fn tick_at(&self, now: Now) {
         let mut store = self.inner.write().await;
-        Self::evaluate(&mut store, &self.thresholds, &self.node_stale, self.stale_after_secs);
+        let changes = store.registry.recheck(now);
+        Self::evaluate(&mut store, &self.thresholds, now);
+        drop(store);
+        self.notify_changes(&changes);
     }
 
     /// Raise or clear an alert. `active: false` clears matching alerts (by `id`,
@@ -316,12 +313,7 @@ impl AppState {
     /// The alert engine: derive alerts from current readings + node liveness.
     /// Each rule upserts with `active = condition`, so alerts self-clear once the
     /// condition resolves.
-    fn evaluate(
-        store: &mut Store,
-        thresholds: &Thresholds,
-        node_stale: &HashMap<String, i64>,
-        default_stale: i64,
-    ) {
+    fn evaluate(store: &mut Store, thresholds: &Thresholds, now: Now) {
         // Battery: low state of charge.
         let soc = store.battery.as_ref().and_then(|b| b.data.soc_percent);
         if let Some(soc) = soc {
@@ -382,15 +374,12 @@ impl AppState {
             }
         }
 
-        // Nodes: offline past their (possibly per-node) stale window.
-        let now = Utc::now();
+        // Nodes: raise while the node registry says offline (SCHEMAS.md §6).
         let offline: Vec<(String, bool)> = store
-            .nodes
-            .values()
-            .map(|n| {
-                let limit = node_stale.get(&n.node_id).copied().unwrap_or(default_stale);
-                (n.node_id.clone(), (now - n.last_seen).num_seconds() > limit)
-            })
+            .registry
+            .nodes(now)
+            .into_iter()
+            .map(|n| (n.node_id, n.liveness == Liveness::Offline))
             .collect();
         for (id, off) in offline {
             Self::upsert(
@@ -405,5 +394,135 @@ impl AppState {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn declared(id: &str, secs: i64) -> NodeConfig {
+        NodeConfig {
+            id: id.to_string(),
+            name: None,
+            subsystems: vec!["battery".to_string()],
+            stale_after_seconds: secs,
+        }
+    }
+
+    fn state(nodes: Vec<NodeConfig>) -> AppState {
+        AppState::new(15, Thresholds::default(), None, "test".to_string(), nodes)
+    }
+
+    /// `secs` monotonic seconds after `base`.
+    fn at(base: Now, secs: u64) -> Now {
+        Now {
+            mono: base.mono + Duration::from_secs(secs),
+            wall: base.wall + chrono::Duration::seconds(secs as i64),
+        }
+    }
+
+    fn envelope(node_id: &str, reported: &str) -> TelemetryEnvelope {
+        serde_json::from_value(json!({
+            "schema": "smores.telemetry.v1", "node_id": node_id, "subsystem": "battery",
+            "source": "mqtt", "timestamp": reported,
+            "data": { "id": "house-1", "voltage_v": 12.8, "soc_percent": 90.0 }
+        }))
+        .unwrap()
+    }
+
+    fn health(node_id: &str, status: &str) -> Health {
+        serde_json::from_value(json!({
+            "schema": "smores.health.v1", "node_id": node_id, "status": status,
+            "firmware_version": "1.0.0", "timestamp": "1970-01-01T00:00:12Z"
+        }))
+        .unwrap()
+    }
+
+    async fn node_offline_alert(s: &AppState, id: &str) -> bool {
+        let store = s.inner.read().await;
+        store.alerts.iter().any(|a| {
+            a.code == "NODE_OFFLINE" && a.id.as_deref() == Some(&format!("node-offline-{id}"))
+        })
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(k) = rx.try_recv() {
+            out.push(k);
+        }
+        out
+    }
+
+    // 5. An alert that names a node is never a sign of life.
+    #[tokio::test]
+    async fn alert_naming_a_node_does_not_refresh_it() {
+        let s = state(vec![declared("n1", 15)]);
+        let base = Now::real();
+        s.apply_envelope_at(envelope("n1", "1970-01-01T00:00:12Z"), base)
+            .await;
+
+        let alert: Alert = serde_json::from_value(json!({
+            "schema": "smores.alert.v1", "severity": "warning", "node_id": "n1",
+            "code": "LOW_PRESSURE", "message": "about n1", "timestamp": "2026-06-18T20:00:10Z"
+        }))
+        .unwrap();
+        s.apply_alert(alert).await;
+
+        s.tick_at(at(base, 16)).await;
+        assert!(node_offline_alert(&s, "n1").await);
+    }
+
+    #[tokio::test]
+    async fn offline_health_raises_node_offline_at_once_and_clears() {
+        let s = state(vec![declared("n1", 15)]);
+        let base = Now::real();
+        s.apply_envelope_at(envelope("n1", "2026-06-18T20:00:00Z"), base)
+            .await;
+        assert!(!node_offline_alert(&s, "n1").await);
+
+        s.apply_health_at(health("n1", "offline"), at(base, 1))
+            .await;
+        assert!(node_offline_alert(&s, "n1").await);
+
+        s.apply_envelope_at(envelope("n1", "2026-06-18T20:00:02Z"), at(base, 2))
+            .await;
+        assert!(!node_offline_alert(&s, "n1").await);
+    }
+
+    #[tokio::test]
+    async fn waiting_node_raises_nothing_until_its_window_passes() {
+        let s = state(vec![declared("n1", 15)]);
+        let base = Now::real();
+        s.tick_at(at(base, 10)).await;
+        assert!(!node_offline_alert(&s, "n1").await);
+        s.tick_at(at(base, 20)).await;
+        assert!(node_offline_alert(&s, "n1").await);
+    }
+
+    #[tokio::test]
+    async fn tick_pushes_only_on_liveness_change() {
+        let s = state(vec![declared("n1", 15)]);
+        let mut rx = s.events.subscribe();
+        let base = Now::real();
+        s.apply_envelope_at(envelope("n1", "2026-06-18T20:00:00Z"), base)
+            .await;
+        drain(&mut rx);
+
+        s.tick_at(at(base, 5)).await;
+        assert!(drain(&mut rx).is_empty(), "no change, no push");
+
+        s.tick_at(at(base, 20)).await;
+        assert_eq!(
+            drain(&mut rx),
+            vec!["nodes".to_string(), "alerts".to_string()]
+        );
+
+        s.tick_at(at(base, 25)).await;
+        assert!(drain(&mut rx).is_empty(), "already offline, no push");
     }
 }

@@ -17,3 +17,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+
+[dev-dependencies]
+# ServiceExt::oneshot, to call the router in memory in tests.
+tower = { version = "0.5", features = ["util"] }

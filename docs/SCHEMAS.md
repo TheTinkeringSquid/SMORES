@@ -99,9 +99,16 @@ payload lives entirely inside `data` (§5).
 | `timestamp` | string | ✓ | UTC RFC 3339. Time the reading was taken at the node. |
 | `data` | object | ✓ | Subsystem payload, schema per §5. |
 
-The backend additionally records its own **`received_at`** wall-clock time per
-(node_id, subsystem) for staleness detection — this is *not* part of the wire
-format.
+The backend additionally records when it **received** each message, per node
+and per (node_id, subsystem). This is *not* part of the wire format. The
+node's `timestamp` is the **reported** time: it is shown to people but never
+used to decide liveness or staleness, because a node on an offline rig may have
+no synced clock.
+
+Elapsed time since receipt is measured on the backend's **monotonic** clock, so
+a jump in the backend's own wall clock (for example when a hub with no
+battery-backed clock first syncs its time) cannot flip nodes online or
+offline. The wall-clock receive time is kept only for display.
 
 ---
 
@@ -234,9 +241,26 @@ Will on disconnect.
 | `errors` | string[] |  | Free-form fault codes. |
 | `timestamp` | string | ✓ | UTC RFC 3339. |
 
-The backend also derives a node **stale/offline** status when
-`now - received_at > stale_after_seconds` (per-node config), independent of any
-self-reported `status`.
+The backend derives each node's **liveness** (`waiting` / `online` /
+`offline`) from when it last received a **sign of life** from that node:
+
+- A sign of life is any telemetry envelope, or a health message whose `status`
+  is `online` or `degraded`. Alerts are never a sign of life, even when they
+  carry a `node_id`.
+- `online`: the last sign of life was received within the node's
+  `stale_after_seconds` (from `smores.toml`, else `SMORES_STALE_SECS`).
+- `offline`: no sign of life within that window, **or** the node published a
+  health message with `status: "offline"` (for example its MQTT Last Will)
+  since its last sign of life. A self-reported `offline` takes effect
+  immediately; the next sign of life brings the node back.
+- `waiting`: a node declared in `smores.toml` that has sent nothing since the
+  backend started and is still within its window, counted from startup.
+
+Apart from `offline`, the self-reported `status` does not affect liveness.
+
+A subsystem reading is **stale** when the last envelope for that
+(node_id, subsystem) was received longer ago than the node's window, even
+while the node itself is `online`.
 
 ---
 
