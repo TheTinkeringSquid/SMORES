@@ -18,6 +18,7 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::config::{NodeConfig, Thresholds};
 use crate::history::HistoryPoint;
 use crate::models::*;
+use crate::node_registry::{Liveness, NodeEntry, Now};
 use crate::state::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -52,10 +53,10 @@ struct SystemHealth {
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<SystemHealth> {
     let store = state.inner.read().await;
-    let online_nodes = store
-        .nodes
-        .values()
-        .filter(|n| !state.is_node_stale(&n.node_id, n.last_seen))
+    let nodes = store.registry.nodes(Now::real());
+    let online_nodes = nodes
+        .iter()
+        .filter(|n| n.liveness == Liveness::Online)
         .count();
 
     let mut subsystems_present = Vec::new();
@@ -72,7 +73,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<SystemHealth> {
 
     Json(SystemHealth {
         status: "ok",
-        node_count: store.nodes.len(),
+        node_count: nodes.len(),
         online_nodes,
         alert_count: store.alerts.len(),
         subsystems_present,
@@ -96,12 +97,13 @@ struct BatteryResponse {
 
 async fn battery(State(state): State<Arc<AppState>>) -> Json<BatteryResponse> {
     let store = state.inner.read().await;
+    let now = Now::real();
     let battery = store.battery.as_ref().map(|s| BatteryView {
         data: s.data.clone(),
         node_id: s.node_id.clone(),
         source: s.source,
         timestamp: s.timestamp,
-        stale: state.is_stale(s.received_at),
+        stale: store.registry.is_reading_stale(&s.node_id, "battery", now),
     });
     Json(BatteryResponse { battery })
 }
@@ -116,12 +118,13 @@ struct TanksResponse {
 
 async fn tanks(State(state): State<Arc<AppState>>) -> Json<TanksResponse> {
     let store = state.inner.read().await;
+    let now = Now::real();
     match store.tanks.as_ref() {
         Some(s) => Json(TanksResponse {
             tanks: s.data.clone(),
             node_id: Some(s.node_id.clone()),
             timestamp: Some(s.timestamp),
-            stale: state.is_stale(s.received_at),
+            stale: store.registry.is_reading_stale(&s.node_id, "tanks", now),
         }),
         None => Json(TanksResponse {
             tanks: Vec::new(),
@@ -142,12 +145,13 @@ struct TpmsResponse {
 
 async fn tpms(State(state): State<Arc<AppState>>) -> Json<TpmsResponse> {
     let store = state.inner.read().await;
+    let now = Now::real();
     match store.tpms.as_ref() {
         Some(s) => Json(TpmsResponse {
             sensors: s.data.clone(),
             node_id: Some(s.node_id.clone()),
             timestamp: Some(s.timestamp),
-            stale: state.is_stale(s.received_at),
+            stale: store.registry.is_reading_stale(&s.node_id, "tpms", now),
         }),
         None => Json(TpmsResponse {
             sensors: Vec::new(),
@@ -158,32 +162,10 @@ async fn tpms(State(state): State<Arc<AppState>>) -> Json<TpmsResponse> {
     }
 }
 
-#[derive(Serialize)]
-struct NodeView {
-    node_id: String,
-    last_seen: Timestamp,
-    online: bool,
-    subsystems: Vec<String>,
-    firmware_version: Option<String>,
-    status: Option<NodeStatus>,
-}
-
-async fn nodes(State(state): State<Arc<AppState>>) -> Json<Vec<NodeView>> {
+/// The node registry with liveness (`docs/API.md`, `SCHEMAS.md` §6).
+async fn nodes(State(state): State<Arc<AppState>>) -> Json<Vec<NodeEntry>> {
     let store = state.inner.read().await;
-    let mut out: Vec<NodeView> = store
-        .nodes
-        .values()
-        .map(|n| NodeView {
-            node_id: n.node_id.clone(),
-            last_seen: n.last_seen,
-            online: !state.is_node_stale(&n.node_id, n.last_seen),
-            subsystems: n.subsystems.clone(),
-            firmware_version: n.health.as_ref().map(|h| h.firmware_version.clone()),
-            status: n.health.as_ref().map(|h| h.status),
-        })
-        .collect();
-    out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-    Json(out)
+    Json(store.registry.nodes(Now::real()))
 }
 
 async fn alerts(State(state): State<Arc<AppState>>) -> Json<Vec<Alert>> {
@@ -245,4 +227,119 @@ async fn config(State(state): State<Arc<AppState>>) -> Json<ConfigView> {
         thresholds: state.thresholds.clone(),
         nodes: state.nodes.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::Thresholds;
+
+    fn declared(id: &str) -> NodeConfig {
+        NodeConfig {
+            id: id.to_string(),
+            name: Some(format!("{id} name")),
+            subsystems: vec!["battery".to_string()],
+            stale_after_seconds: 15,
+        }
+    }
+
+    /// The `/nodes` JSON matches `docs/API.md`, over the real router, in memory.
+    #[tokio::test]
+    async fn nodes_endpoint_matches_the_documented_contract() {
+        let state = Arc::new(AppState::new(
+            20,
+            Thresholds::default(),
+            None,
+            "test".to_string(),
+            vec![
+                declared("a-online"),
+                declared("b-waiting"),
+                declared("c-offline"),
+            ],
+        ));
+        // A node whose clock never synced: reported time in 1970.
+        let env: TelemetryEnvelope = serde_json::from_value(json!({
+            "schema": "smores.telemetry.v1", "node_id": "a-online", "subsystem": "battery",
+            "source": "mqtt", "timestamp": "1970-01-01T00:00:12Z",
+            "data": { "id": "house-1", "voltage_v": 12.8 }
+        }))
+        .unwrap();
+        state.apply_envelope(env).await;
+        let offline: Health = serde_json::from_value(json!({
+            "schema": "smores.health.v1", "node_id": "c-offline", "status": "offline",
+            "firmware_version": "2.0.0", "timestamp": "1970-01-01T00:00:12Z"
+        }))
+        .unwrap();
+        state.apply_health(offline).await;
+        let stray: TelemetryEnvelope = serde_json::from_value(json!({
+            "schema": "smores.telemetry.v1", "node_id": "d-undeclared", "subsystem": "tanks",
+            "source": "mqtt", "timestamp": "2026-06-18T20:00:00Z",
+            "data": { "tanks": [] }
+        }))
+        .unwrap();
+        state.apply_envelope(stray).await;
+
+        let res = router(state)
+            .oneshot(Request::get("/api/v1/nodes").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let nodes = body.as_array().expect("array");
+
+        let ids: Vec<&str> = nodes
+            .iter()
+            .map(|n| n["node_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a-online", "b-waiting", "c-offline", "d-undeclared"]);
+
+        let expected_keys = [
+            "declared",
+            "firmware_version",
+            "last_seen",
+            "last_seen_age_s",
+            "liveness",
+            "name",
+            "node_id",
+            "stale_after_seconds",
+            "status",
+            "subsystems",
+        ];
+        for n in nodes {
+            let mut keys: Vec<&str> = n.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort();
+            assert_eq!(keys, expected_keys, "fields of {}", n["node_id"]);
+        }
+
+        let (a, b, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+        assert_eq!(a["liveness"], "online");
+        assert_eq!(a["declared"], true);
+        assert_eq!(a["name"], "a-online name");
+        assert_eq!(a["last_seen_age_s"], 0);
+        assert!(
+            a["last_seen"].as_str().unwrap().starts_with("20"),
+            "wall receive time, not 1970"
+        );
+
+        assert_eq!(b["liveness"], "waiting");
+        assert_eq!(b["last_seen"], Value::Null);
+        assert_eq!(b["last_seen_age_s"], Value::Null);
+        assert_eq!(b["subsystems"], json!(["battery"]));
+
+        assert_eq!(c["liveness"], "offline");
+        assert_eq!(c["status"], "offline");
+        assert_eq!(c["firmware_version"], "2.0.0");
+
+        assert_eq!(d["liveness"], "online");
+        assert_eq!(d["declared"], false);
+        assert_eq!(d["name"], Value::Null);
+        assert_eq!(d["stale_after_seconds"], 20);
+        assert_eq!(d["subsystems"], json!(["tanks"]));
+    }
 }

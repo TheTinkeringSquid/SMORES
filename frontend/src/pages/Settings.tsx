@@ -1,14 +1,16 @@
-import { useApi } from "../api";
-import type { AppConfig, NodeView } from "../types";
-import { fmt, kpaToPsi, relativeTime } from "../format";
+import { ageNow, useApi, useNodes, useTicker } from "../api";
+import type { AppConfig } from "../types";
+import { fmt, formatAge, kpaToPsi, livenessDot } from "../format";
 
-/** Read-only view of the effective config: system name, alert thresholds, and
- *  the node registry merged with live status from /nodes. */
+/** Read-only view of the effective config (system name, alert thresholds) and
+ *  the node registry from /nodes: declared nodes plus any undeclared ones. */
 export function Settings() {
   const cfg = useApi<AppConfig>("config", "/config");
-  const live = useApi<NodeView[]>("nodes", "/nodes");
+  const reg = useNodes();
+  const now = useTicker();
   const c = cfg.data;
-  const liveById = new Map((live.data ?? []).map((n) => [n.node_id, n]));
+  const nodes = reg.data?.nodes ?? [];
+  const fetchedAt = reg.data?.fetchedAt ?? now;
 
   return (
     <div className="settings">
@@ -68,11 +70,11 @@ export function Settings() {
           <h2>Node registry</h2>
         </header>
         <div className="card__body">
-          {c && c.nodes.length > 0 ? (
+          {nodes.length > 0 ? (
             <table className="ntable">
               <thead>
                 <tr>
-                  <th aria-label="status" />
+                  <th aria-label="liveness" />
                   <th>Node</th>
                   <th>Subsystems</th>
                   <th>Stale after</th>
@@ -81,29 +83,32 @@ export function Settings() {
                 </tr>
               </thead>
               <tbody>
-                {c.nodes.map((n) => {
-                  const l = liveById.get(n.id);
-                  const online = l?.online ?? false;
-                  return (
-                    <tr key={n.id}>
-                      <td>
-                        <span className={`dot ${online ? "dot--ok" : "dot--off"}`} />
-                      </td>
-                      <td>
-                        <div>{n.name ?? n.id}</div>
-                        <div className="muted small">{n.id}</div>
-                      </td>
-                      <td>{n.subsystems.join(", ")}</td>
-                      <td>{n.stale_after_seconds}s</td>
-                      <td>{l?.firmware_version ?? "—"}</td>
-                      <td>{l ? relativeTime(l.last_seen) : "—"}</td>
-                    </tr>
-                  );
-                })}
+                {nodes.map((n) => (
+                  <tr key={n.node_id}>
+                    <td>
+                      <span className={`dot ${livenessDot(n.liveness)}`} title={n.liveness} />
+                    </td>
+                    <td>
+                      <div>
+                        {n.name ?? n.node_id}
+                        {!n.declared && <span className="tag tag--warn"> undeclared</span>}
+                      </div>
+                      <div className="muted small">{n.node_id}</div>
+                    </td>
+                    <td>{n.subsystems.join(", ")}</td>
+                    <td>{n.stale_after_seconds}s</td>
+                    <td>{n.firmware_version ?? "—"}</td>
+                    <td>
+                      {n.liveness === "waiting" ? "waiting" : formatAge(ageNow(n, fetchedAt, now))}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           ) : (
-            <p className="muted">No nodes configured (add some in smores.toml).</p>
+            <p className="muted">
+              {reg.isLoading ? "Loading…" : "No nodes declared or seen yet (add some in smores.toml)."}
+            </p>
           )}
         </div>
       </section>
